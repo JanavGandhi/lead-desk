@@ -56,6 +56,20 @@
 
 **Trade-offs / follow-up:** Returning `404` instead of `403` for out-of-scope IDs avoids confirming that a lead exists for another team. Note that access control still depends on the untrusted `x-user-id` header until real authentication is added (see below).
 
+## 5. Notes empty after migration
+
+**Reported:** "After the latest database migration, the notes on every lead show up empty."
+
+**How I found it:** I read `server/migrations/003_notes_content.sql` with help from AI analysis, then ran migrations `001` and `002` on an in-memory database, added a note and ran `003`. `body` still had the text but `content` was `null`.
+
+**Cause:** Migration `003_notes_content.sql` adds the nullable `content` column and immediately runs `UPDATE notes SET content = body WHERE content IS NOT NULL;`. Because every existing row starts with `content = NULL`, the `UPDATE` matches nothing and leaves `content` empty while `GET /api/leads/:id` reads `notes.content AS text`. Separately, `server/seed.js` runs after migrations and only inserted `body`, leaving all seeded notes with `content = NULL` too.
+
+**Fix:** Left `003_notes_content.sql` untouched (already applied in production) and added `server/migrations/005_backfill_notes_content.sql` with `UPDATE notes SET content = body WHERE content IS NULL;`. Updated `server/seed.js` to write `content` alongside `body`.
+
+**Test:** Added `test/notes-migration.test.js`. It copies migrations `001`–`002` to a temp directory, inserts a note into `body`, then runs all migrations and checks both `notes.content` and `GET /api/leads/:id`. It also checks that existing non-null `content` is not overwritten, and runs `server/seed.js` against a temp database checking that no note has `NULL` content. Before the fix, the migration test saw `null` instead of the note text and `seed.js` left `399` of `399` notes with `NULL` content. After the fix, all 3 tests pass.
+
+**Trade-offs / follow-up:** `005` only backfills `NULL` rows, so any notes written with `content` after `003` are preserved. Keeping both `body` and `content` in sync is temporary until `body` is dropped in a future release. Existing local databases created by `seed.js` before this fix will get backfilled when `npm run migrate` runs.
+
 ## Other things I found
 
 - `npm test` ran `node --test test/`, which passes on Node `v26.15.1` but failed on Node `v22.24.0` (`Error: Cannot find module '.../test'`). Since `README.md` allows Node `22.13+`, I changed the script in `package.json` to `node --test "test/**/*.test.js"` and confirmed it passes on both Node `v22.24.0` and `v26.15.1`.
