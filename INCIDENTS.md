@@ -70,6 +70,36 @@
 
 **Trade-offs / follow-up:** `005` only backfills `NULL` rows, so any notes written with `content` after `003` are preserved. Keeping both `body` and `content` in sync is temporary until `body` is dropped in a future release. Existing local databases created by `seed.js` before this fix will get backfilled when `npm run migrate` runs.
 
+## 6. Duplicate leads and emails
+
+**Reported:** "Some people get our thank-you message twice, and their lead shows up twice in the list."
+
+**How I found it:** I read `POST /api/leads` with help from AI analysis, then sent the same `submission_id` twice at once with `curl` and got 2 leads and 2 emails.
+
+**Cause:** `leads.submission_id` had no unique constraint and was never checked before inserting. `POST /api/leads` also awaited `mailer.send` before inserting the row, so concurrent requests (or multiple Lambda copies handling retries/double-taps) both sent an email and inserted a lead. Even a "SELECT first, then INSERT" check would still race across concurrent instances. In `web/src/EnquiryForm.jsx`, the Send button stayed enabled while a request was in flight.
+
+**Fix:**
+- Added `server/migrations/006_unique_submission_id.sql`, which clears `submission_id` to `NULL` on all but the earliest (`MIN(id)`) row of each duplicate group without deleting any leads, then creates a unique index `idx_leads_submission_id` on `leads(submission_id)` (SQLite allows multiple `NULL` values in a unique index and matches `ON CONFLICT(submission_id) DO NOTHING`).
+- Updated `POST /api/leads` in `server/app.js` to normalize missing, non-string, or blank `submission_id` values to `null`, insert first using `ON CONFLICT(submission_id) DO NOTHING`, and send the email only when `result.changes === 1`. Duplicate submissions return `200` with the existing lead's `id`.
+- Wrapped `mailer.send` in `try`/`catch` (logging the error and still returning `201`) so a transient email failure after insert does not lose the lead or report failure for an enquiry that was saved.
+- Updated `web/src/EnquiryForm.jsx` to disable the Send button while a request is in flight (the server constraint remains the real protection).
+
+**Test:** Added `test/duplicate-leads.test.js` covering:
+1. Two concurrent `POST /api/leads` requests with the same `submission_id` sent to two app instances sharing one database (expects `[200, 201]`, the same returned `id`, 1 lead, and 1 email).
+2. Empty, whitespace-only, and missing `submission_id` values (stored as `NULL`, creating 3 separate leads and 3 emails).
+3. Running migration `006` on a database that already has duplicate `submission_id` rows (keeps all 6 leads, keeps `submission_id` only on the earliest row of the group, sets the other duplicates to `NULL`, and rejects future duplicate inserts with a `UNIQUE constraint failed` error).
+
+Before the fix, all 3 tests failed (`[201, 201]` instead of `[200, 201]`, only `1` of `3` rows had `NULL` `submission_id`, and duplicate `submission_id` rows remained `'dup-abc'`). After the fix, all 3 pass.
+
+**Trade-offs / follow-up:** If `mailer.send` fails after the insert, the lead is preserved and the caller still gets `201`, but the thank-you email is only logged and not retried automatically. A production follow-up would record email delivery status or enqueue the email in an outbox/retry worker. Also, sending `email.trim()` fixes a minor mismatch where the raw untrimmed email was previously passed to `mailer.send`.
+
 ## Other things I found
 
 - `npm test` ran `node --test test/`, which passes on Node `v26.15.1` but failed on Node `v22.24.0` (`Error: Cannot find module '.../test'`). Since `README.md` allows Node `22.13+`, I changed the script in `package.json` to `node --test "test/**/*.test.js"` and confirmed it passes on both Node `v22.24.0` and `v26.15.1`.
+
+## Other things I noticed but did not change
+
+- **No real authentication (`x-user-id`):** `currentUser` in `server/app.js` trusts the `x-user-id` header directly with no password, session, or signed token. Anyone can send `x-user-id: 1` and act as an admin, so the role/team scoping fixed in Problem 4 is only meaningful once real authentication is added.
+- **Unprotected internal digest endpoint:** `POST /api/internal/digest` has no authentication or caller check, yet triggers an email and returns lead names and emails in the response body.
+- **Public enquiry form hardening:** `POST /api/leads` has no rate limiting and uses weak input checks (`name?.trim()`, `email?.includes('@')`, `message?.trim()`). Non-string JSON values (e.g. numbers, objects, or booleans) throw a `TypeError` (500) instead of returning `400`.
+- **Existing duplicate rows in production:** Migration `006` clears duplicate `submission_id` values so the unique index builds without deleting leads, but any duplicate lead rows already created in production still need a reviewed manual cleanup.
