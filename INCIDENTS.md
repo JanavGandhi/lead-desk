@@ -28,6 +28,20 @@
 
 **Trade-offs / follow-up:** `GET /api/stats` now runs one query per request instead of reading memory; as the table grows, an index on `leads(created_at)` would keep this range count fast (and also help the daily digest).
 
+## 3. Slow lead list
+
+**Reported:** "The leads list takes several seconds to load now that we have a few hundred leads."
+
+**How I found it:** I read `GET /api/leads` with help from AI analysis and saw it queries inside a loop. My local database has 401 leads, 267 with an owner, so one list load runs 670 queries, about 6.7 s at 10 ms each in production. This is calculated, not a measured load time.
+
+**Cause:** `GET /api/leads` had an N+1 query pattern: it fetched all scoped leads, then inside `.map()` ran a separate query for the owner name (whenever `owner_id` was set) and another `SELECT COUNT(*)` for that lead's notes. Because each query is a ~10 ms network round trip in production, total latency grew linearly with the number of leads. `notes(lead_id)` also had no index.
+
+**Fix:** Replaced the loop in `server/app.js` with a single query using a `LEFT JOIN users` for `owner_name` and a `LEFT JOIN` on a grouped `SELECT lead_id, COUNT(*) AS count FROM notes GROUP BY lead_id` subquery with `COALESCE(..., 0)` for `notes_count`, keeping the same response shape. Added `server/migrations/004_notes_lead_id_index.sql` to create `idx_notes_lead_id` on `notes(lead_id)`.
+
+**Test:** Added `test/lead-list.test.js`. It wraps `db.prepare` to count executed statements (`.all`/`.get`/`.run`), checks `owner_name` and `notes_count` (including `null` owner and `0` notes), and asserts the query count stays constant when growing from 5 leads to 25 leads. It also checks via `PRAGMA` that `notes(lead_id)` is indexed. Before the fix, 5 leads ran 10 queries, 25 leads ran 40 queries, and the index check failed. After the fix, both sizes run 2 queries (1 for `requireUser`, 1 for the list) and the index exists.
+
+**Trade-offs / follow-up:** The grouped subquery aggregates all rows in `notes`, which is fine at this scale and keeps it to one round trip. If `notes` grows very large while users only see a small slice of leads (or once pagination is added), filtering the subquery or using a correlated subquery backed by `idx_notes_lead_id` would avoid scanning unrelated notes.
+
 ## Other things I found
 
 - `npm test` ran `node --test test/`, which passes on Node `v26.15.1` but failed on Node `v22.24.0` (`Error: Cannot find module '.../test'`). Since `README.md` allows Node `22.13+`, I changed the script in `package.json` to `node --test "test/**/*.test.js"` and confirmed it passes on both Node `v22.24.0` and `v26.15.1`.
