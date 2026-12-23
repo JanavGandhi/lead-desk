@@ -42,6 +42,20 @@
 
 **Trade-offs / follow-up:** The grouped subquery aggregates all rows in `notes`, which is fine at this scale and keeps it to one round trip. If `notes` grows very large while users only see a small slice of leads (or once pagination is added), filtering the subquery or using a correlated subquery backed by `idx_notes_lead_id` would avoid scanning unrelated notes.
 
+## 4. Manager sees another team's leads (and missing scope on detail/note routes)
+
+**Reported:** "A sales manager says she can see leads that belong to the Accounts team."
+
+**How I found it:** I read `server/lib/access.js` and `server/app.js` with help from AI analysis, then used `curl`. Ravi (sales manager) could see 134 accounts leads, and Kabir (sales member) could open accounts lead 1 by its ID.
+
+**Cause:** Two gaps existed. First, `leadScope` in `server/lib/access.js` returned `{ where: '1 = 1', params: [] }` for both `admin` and `manager`, even though the comment says managers should see only their team. Second, `GET /api/leads/:id` and `POST /api/leads/:id/notes` in `server/app.js` never applied `leadScope`, so any signed-in user could read or add notes to any lead by guessing its ID.
+
+**Fix:** Updated `leadScope` in `server/lib/access.js` so `manager` gets `{ where: 'leads.team = ?', params: [user.team] }`. Applied `leadScope` to both `GET /api/leads/:id` and `POST /api/leads/:id/notes` in `server/app.js`, wrapped in parentheses (`WHERE leads.id = ? AND (${scope.where})`), returning `404` when out of scope.
+
+**Test:** Added `test/access.test.js` covering list, detail, and add-note for admin, sales manager, and sales member across owned, same-team-other-owner, unassigned, and other-team leads. Before the fix, admin passed while manager failed (saw `Accounts Own` in list) and member failed (`200 !== 404` on `salesOther` detail). After the fix, all 3 tests pass and no unauthorized notes are written.
+
+**Trade-offs / follow-up:** Returning `404` instead of `403` for out-of-scope IDs avoids confirming that a lead exists for another team. Note that access control still depends on the untrusted `x-user-id` header until real authentication is added (see below).
+
 ## Other things I found
 
 - `npm test` ran `node --test test/`, which passes on Node `v26.15.1` but failed on Node `v22.24.0` (`Error: Cannot find module '.../test'`). Since `README.md` allows Node `22.13+`, I changed the script in `package.json` to `node --test "test/**/*.test.js"` and confirmed it passes on both Node `v22.24.0` and `v26.15.1`.
